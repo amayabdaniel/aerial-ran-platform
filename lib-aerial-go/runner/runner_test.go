@@ -2,10 +2,14 @@ package runner
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -161,5 +165,68 @@ func TestHandlerEnforcesBodyLimit(t *testing.T) {
 		bytes.NewReader(bytes.Repeat([]byte("a"), int(bodylimit.DefaultMaxBytes)+1<<10))))
 	if overRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("over-limit request: want 413, got %d — body limit not enforced", overRec.Code)
+	}
+}
+
+// TestRunRefusesShortSecret pins the CALL SITE, where TestValidateSecretFloor pins
+// only the helper. That test proves validateSecret rejects a short key; nothing proved
+// Run actually CALLS it on the boot path. Deleting the `if err := validateSecret(
+// opts.JWTSecret)` block in Run leaves validateSecret and TestValidateSecretFloor intact,
+// compiles (Go does not flag an unused function), and the whole repo stays green — the
+// single seam that covers all seven services can be removed undetected. That is the
+// parse-test-is-not-wiring-test gap applied to this guard: the prose in Run's and the
+// floor test's comments ("Run calls validateSecret before buildIssuer and os.Exit(1)s")
+// is a note describing a guard, not a guard.
+//
+// Run calls os.Exit(1) on a sub-floor secret, which no in-process test can survive, so
+// this uses the standard subprocess seam: the parent re-execs this same test binary with
+// RUNNER_PREFLIGHT_CRASH=1; the child calls Run with a property-sized short secret
+// (minJWTSecretLen-1, never the rotation-queue dev literal) and Run refuses to boot.
+//
+// The parent asserts the child exited 1 AND logged "invalid JWT_SECRET". The log line,
+// not the exit code, is what attributes the exit to the preflight: exit code 1 is also
+// reachable by Run's pgxpool and listen failure paths, so a code-only assertion would be
+// satisfied by the wrong exit. The deliberately invalid DatabaseURL (bad port) is never
+// reached while the call site exists — validateSecret fires first — but under the
+// call-site-deleted mutation it makes pgxpool.New fail synchronously, so the child still
+// exits 1 yet without "invalid JWT_SECRET": the code assertion passes and the log
+// assertion is the one that goes red. Proven by that mutation; see the commit body.
+//
+// Does NOT cover: ordering relative to tracing/pgxpool/listen; the error text beyond the
+// "invalid JWT_SECRET" log key; the three config-package Load() floors (their own guards,
+// and TestValidateSecretFloor remains the helper's). It covers exactly that Run, as
+// compiled, refuses a sub-floor secret at boot — the wiring TestValidateSecretFloor
+// cannot see.
+func TestRunRefusesShortSecret(t *testing.T) {
+	if os.Getenv("RUNNER_PREFLIGHT_CRASH") == "1" {
+		// Child process: Run must os.Exit(1) at the preflight, before any I/O.
+		Run(Opts{
+			ServiceName: "preflight-test",
+			Port:        "0",
+			DatabaseURL: "postgres://u@h:notaport/db", // bad port; only reached if the call site is gone
+			JWTSecret:   strings.Repeat("x", minJWTSecretLen-1),
+			JWTIssuer:   "preflight-test",
+			JWTAudience: "preflight-test",
+		})
+		return // unreached while the call site in Run exists
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunRefusesShortSecret$")
+	cmd.Env = append(os.Environ(), "RUNNER_PREFLIGHT_CRASH=1")
+	out, err := cmd.CombinedOutput()
+
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("Run returned without exiting on a %d-char secret; err=%v\nchild output:\n%s",
+			minJWTSecretLen-1, err, out)
+	}
+	if ee.ExitCode() != 1 {
+		t.Fatalf("child exit code = %d, want 1 (Run should os.Exit(1) on a short secret)\nchild output:\n%s",
+			ee.ExitCode(), out)
+	}
+	if !bytes.Contains(out, []byte("invalid JWT_SECRET")) {
+		t.Fatalf("child exited 1 but not via the JWT_SECRET preflight: want \"invalid JWT_SECRET\" in its log, got:\n%s", out)
 	}
 }
