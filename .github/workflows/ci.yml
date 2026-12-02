@@ -1,0 +1,96 @@
+# CI for aerial-ran-platform.
+#
+# DELIBERATELY INERT -- the maintainer has limited GitHub Actions minutes, so
+# nothing that happens on its own starts this workflow. Both the push and the
+# pull_request triggers are filtered to the branch `ci-disabled`, which does
+# not exist on this remote. Creating a branch by that name is the single way
+# to make this file start spending minutes again, so do not create one.
+#
+# To run it, use workflow_dispatch ("Run workflow" in the Actions tab). That
+# keeps working because the file lives on the default branch; the branch
+# filters above apply to push and pull_request only, never to a dispatch.
+# Integration tests (testcontainers) stay gated on workflow_dispatch anyway.
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci-disabled]  # non-existent: see the note above
+    paths:
+      - "**/*.go"
+      - "**/go.mod"
+      - "**/go.sum"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    branches: [ci-disabled]  # non-existent: no PR can target it
+    paths:
+      - "**/*.go"
+      - "**/go.mod"
+      - "**/go.sum"
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit tests + vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: build all modules
+        run: |
+          for m in lib-aerial-go svc-aerial-iam svc-aerial-subscriber svc-aerial-esim \
+                   svc-aerial-provision svc-aerial-ran-control svc-aerial-billing svc-aerial-messaging; do
+            echo "::group::build $m"; (cd "$m" && GOWORK="$GITHUB_WORKSPACE/go.work" go build ./...); echo "::endgroup::"
+          done
+      - name: vet
+        run: |
+          for m in lib-aerial-go svc-aerial-iam svc-aerial-subscriber svc-aerial-esim \
+                   svc-aerial-provision svc-aerial-ran-control svc-aerial-billing svc-aerial-messaging; do
+            echo "::group::vet $m"; (cd "$m" && GOWORK="$GITHUB_WORKSPACE/go.work" go vet ./...); echo "::endgroup::"
+          done
+      - name: unit tests (race)
+        run: |
+          for m in lib-aerial-go svc-aerial-iam svc-aerial-subscriber svc-aerial-esim \
+                   svc-aerial-provision svc-aerial-ran-control svc-aerial-billing svc-aerial-messaging; do
+            echo "::group::test $m"; (cd "$m" && GOWORK="$GITHUB_WORKSPACE/go.work" go test -race ./...); echo "::endgroup::"
+          done
+
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: scan
+        run: |
+          for m in lib-aerial-go svc-aerial-iam svc-aerial-subscriber svc-aerial-esim \
+                   svc-aerial-provision svc-aerial-ran-control svc-aerial-billing svc-aerial-messaging; do
+            echo "::group::vuln $m"; (cd "$m" && GOWORK="$GITHUB_WORKSPACE/go.work" "$(go env GOPATH)/bin/govulncheck" ./...); echo "::endgroup::"
+          done
+
+  integration:
+    name: integration (testcontainers)
+    runs-on: ubuntu-latest
+    # Only on manual dispatch — these pull Docker images and take minutes.
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - name: integration tests
+        run: |
+          for m in svc-aerial-iam svc-aerial-subscriber; do
+            echo "::group::integration $m"; (cd "$m" && GOWORK=off go test -tags integration -count=1 ./internal/repository/...); echo "::endgroup::"
+          done
