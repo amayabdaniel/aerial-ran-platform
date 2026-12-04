@@ -65,9 +65,17 @@ func Run(opts Opts) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// A non-empty but unusable OTEL endpoint is an operator misconfiguration that
+	// otherwise leaves the service running untraced while believing it is traced
+	// (tracing.Setup validates the endpoint and surfaces the error here). Log it
+	// at Error, not Warn, so it is not filtered out at a raised prod log level —
+	// but keep booting: tracing is a diagnostic channel, not a request path, and
+	// refusing to serve over a traces misconfig is worse than serving untraced.
+	// shutdownTracer is never nil, even on this error path (tracing.Setup
+	// contract), so the unconditional defer below cannot nil-panic.
 	shutdownTracer, err := tracing.Setup(ctx, opts.ServiceName, opts.OTelEndpoint)
 	if err != nil {
-		logger.Warn("tracing setup failed", "err", err)
+		logger.Error("tracing disabled: invalid OTEL_EXPORTER_OTLP_ENDPOINT", "err", err)
 	}
 	defer func() { _ = shutdownTracer(context.Background()) }()
 
