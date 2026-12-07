@@ -14,6 +14,8 @@
 package envaudit
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -158,8 +160,11 @@ func TestEnvExampleKnobsHaveConsumers(t *testing.T) {
 	if !gitGrepHasConsumer(t, root, "JWT_SECRET") {
 		t.Fatal("instrument blind: JWT_SECRET has many consumers but git grep reported none")
 	}
-	if gitGrepHasConsumer(t, root, "ZZ_NAME_THAT_APPEARS_NOWHERE_31337") {
-		t.Fatal("instrument false-positive: a name that appears nowhere was reported as consumed")
+	// The negative control is generated at runtime, never written as a literal:
+	// a hardcoded sentinel becomes a false positive the moment this test file is
+	// tracked, because git grep then finds the sentinel in the test's own source.
+	if absent := randomAbsentName(t); gitGrepHasConsumer(t, root, absent) {
+		t.Fatalf("instrument false-positive: %q appears nowhere but was reported as consumed", absent)
 	}
 
 	declared := parseEnvExample(t, filepath.Join(root, ".env.example"))
@@ -220,14 +225,23 @@ func parseEnvExample(t *testing.T, path string) []string {
 // test fails loud rather than reading the error as a zero.
 func gitGrepHasConsumer(t *testing.T, root, name string) bool {
 	t.Helper()
-	cmd := exec.Command("git", "grep", "-lw", name, "--",
+	args := []string{"grep", "-lw", name, "--",
 		".",
 		":(exclude).env.example",
 		":(exclude)infra/k8s/platform/secrets.env.example",
 		":(exclude)*.md",
 		":(exclude)docs/",
 		":(exclude)web/",
-	)
+	}
+	// Exclude this guard's OWN package directory. Every knob name the test cites
+	// — the exceptions map keys, comments, control names — is a tracked literal
+	// here; without this exclude a name mentioned only in the test whitens itself
+	// (the orphan-exception hole: delete the exception and the knob still passes).
+	// Computed relative to root so it follows the package if it moves.
+	if self := selfDirRel(root); self != "" {
+		args = append(args, ":(exclude)"+self)
+	}
+	cmd := exec.Command("git", args...)
 	cmd.Dir = root
 	out, err := cmd.Output()
 	if err != nil {
@@ -237,4 +251,29 @@ func gitGrepHasConsumer(t *testing.T, root, name string) bool {
 		t.Fatalf("git grep for %q did not run cleanly (not a no-match): %v", name, err)
 	}
 	return len(strings.TrimSpace(string(out))) > 0
+}
+
+// selfDirRel is this test package's directory, relative to root, for a git
+// pathspec that excludes the guard's own source from the consumer search.
+func selfDirRel(root string) string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return ""
+	}
+	rel, err := filepath.Rel(root, filepath.Dir(file))
+	if err != nil {
+		return ""
+	}
+	return rel
+}
+
+// randomAbsentName returns a name that cannot exist anywhere in the tree,
+// generated at runtime so it is never a source literal this test could match.
+func randomAbsentName(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("crypto/rand: %v", err)
+	}
+	return "ZZ_ABSENT_" + strings.ToUpper(hex.EncodeToString(b))
 }
