@@ -3,6 +3,8 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,6 +12,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -229,4 +233,133 @@ func TestRunRefusesShortSecret(t *testing.T) {
 	if !bytes.Contains(out, []byte("invalid JWT_SECRET")) {
 		t.Fatalf("child exited 1 but not via the JWT_SECRET preflight: want \"invalid JWT_SECRET\" in its log, got:\n%s", out)
 	}
+}
+
+// randomSecret returns a fresh 32-char hex secret (>= minJWTSecretLen) generated
+// at test time, so negative assertions test the property "not the committed dev
+// default" rather than pinning any one literal from Daniel's rotation queue.
+func randomSecret(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("crypto/rand: %v", err)
+	}
+	return hex.EncodeToString(b) // 32 hex chars
+}
+
+// TestUsesPublicDevSecret gates the predicate behind Run's public-default warning.
+// The gap it closes: the length floor clears the committed 36-char dev default, so
+// a service booting on that public key signs forgeable tokens with no signal. The
+// positive case is the committed default via the constant (which
+// TestDevSecretConstMatchesEnvExample ties to .env.example); the negative is a
+// secret generated at test time, never a pinned literal — the value is on the
+// rotation queue, and a pinned negative would be a second edit site that rots
+// silently.
+func TestUsesPublicDevSecret(t *testing.T) {
+	if !usesPublicDevSecret(knownPublicDevSecret) {
+		t.Fatalf("committed dev default must be recognised as the public key")
+	}
+	if usesPublicDevSecret("") {
+		t.Fatalf("empty secret is not the public dev default")
+	}
+	rnd := randomSecret(t)
+	if usesPublicDevSecret(rnd) {
+		t.Fatalf("a random %d-char secret must not be read as the public dev default", len(rnd))
+	}
+}
+
+// TestDevSecretConstMatchesEnvExample ties knownPublicDevSecret to the value
+// .env.example actually ships. Without it, pinning the literal in runner.go is a
+// hidden edit site: a rotation that changes .env.example and the seven env.Or
+// defaults but not this constant would leave usesPublicDevSecret comparing against
+// a stale value — silently never firing, with every other test still green. Here
+// that drift is a red build instead.
+func TestDevSecretConstMatchesEnvExample(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed; cannot locate .env.example")
+	}
+	path := filepath.Join(filepath.Dir(file), "..", "..", ".env.example")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	const key = "JWT_SECRET="
+	shipped, found := "", false
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, key) {
+			shipped = strings.TrimSpace(strings.TrimPrefix(line, key))
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("no %q line in %s — cannot confirm the warning tracks the shipped default", key, path)
+	}
+	if shipped != knownPublicDevSecret {
+		t.Fatalf(".env.example ships JWT_SECRET=%q but runner.knownPublicDevSecret=%q — update the constant so usesPublicDevSecret keeps matching the shipped default", shipped, knownPublicDevSecret)
+	}
+}
+
+// TestRunWarnsOnPublicDevSecret pins the CALL SITE for the public-default warning,
+// as TestRunRefusesShortSecret does for the length floor: TestUsesPublicDevSecret
+// proves the predicate, but nothing proves Run calls it on the boot path. Deleting
+// the `if usesPublicDevSecret(...)` block in Run leaves the predicate and its unit
+// test intact and the repo green, and the one signal a service running on the
+// public key emits disappears undetected.
+//
+// Run reaches the warning only for a secret that clears the length floor and then
+// blocks on a live server, so the child is given a deliberately invalid
+// DatabaseURL (bad port): pgxpool.New fails synchronously just after the warning,
+// so the child exits with no server to tear down. The assertion is on the LOG, not
+// the exit code — the child exits 1 in both cases, and the distinguishing signal
+// is the warning line's presence or absence. Both directions are checked: the
+// committed default must warn and must NOT have tripped the length floor ("invalid
+// JWT_SECRET"), and a test-time random secret must stay silent.
+func TestRunWarnsOnPublicDevSecret(t *testing.T) {
+	if secret := os.Getenv("RUNNER_WARN_SECRET"); secret != "" {
+		// Child: clears the floor, warns iff secret is the public default, then
+		// os.Exit(1)s at pgxpool.New (bad port) before binding a server.
+		Run(Opts{
+			ServiceName: "warn-test",
+			Port:        "0",
+			DatabaseURL: "postgres://u@h:notaport/db",
+			JWTSecret:   secret,
+			JWTIssuer:   "warn-test",
+			JWTAudience: "warn-test",
+		})
+		return // unreached: pgxpool.New fails synchronously on the bad port
+	}
+
+	const warn = "JWT_SECRET is the public dev default"
+
+	out := runWarnChild(t, knownPublicDevSecret)
+	if !bytes.Contains(out, []byte(warn)) {
+		t.Fatalf("public dev default: want %q in child output, got:\n%s", warn, out)
+	}
+	if bytes.Contains(out, []byte("invalid JWT_SECRET")) {
+		t.Fatalf("public dev default must clear the length floor, not trip it; child output:\n%s", out)
+	}
+
+	rnd := randomSecret(t)
+	out = runWarnChild(t, rnd)
+	if bytes.Contains(out, []byte(warn)) {
+		t.Fatalf("a random %d-char secret must not trigger the public-default warning; child output:\n%s", len(rnd), out)
+	}
+}
+
+// runWarnChild re-execs this test binary as the warn-test child with the given
+// JWT secret and returns its combined output. The child exits 1 at pgxpool.New;
+// that exit error is expected and ignored — the warning line is the signal.
+func runWarnChild(t *testing.T, secret string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunWarnsOnPublicDevSecret$")
+	cmd.Env = append(os.Environ(), "RUNNER_WARN_SECRET="+secret)
+	out, _ := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("warn child timed out (Run did not exit at pgxpool as expected); output:\n%s", out)
+	}
+	return out
 }

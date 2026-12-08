@@ -62,6 +62,20 @@ func Run(opts Opts) {
 		os.Exit(1)
 	}
 
+	// The length floor above is blind to the one key guaranteed to be present:
+	// the committed dev default is 36 chars, so it clears minJWTSecretLen. That
+	// key is public — it lives in .env.example, scripts/run-svcs.sh and every
+	// service's env.Or fallback, and docs/CREDENTIAL_ROTATION.md records it as a
+	// burned credential — so a service that boots on it signs HS256 tokens that
+	// anyone who can read the repo can forge, with no other signal. Surface it at
+	// Error (same reasoning as the tracing misconfig below: Error so a raised
+	// prod log level cannot filter it out) and keep booting: whether to refuse a
+	// known-public key outright is a deployment-posture call for the operator,
+	// not one this seam should make unilaterally.
+	if usesPublicDevSecret(opts.JWTSecret) {
+		logger.Error("JWT_SECRET is the public dev default committed to this repository; any repo reader can forge tokens for this service — set a real secret and rotate per docs/CREDENTIAL_ROTATION.md")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -171,6 +185,24 @@ func validateSecret(secret string) error {
 		return fmt.Errorf("JWT_SECRET must be at least %d chars", minJWTSecretLen)
 	}
 	return nil
+}
+
+// knownPublicDevSecret is the HS256 signing key committed to the repo as the dev
+// default: the env.Or fallback in all seven services, scripts/run-svcs.sh and
+// .env.example all ship this exact value. It is 36 chars, so it clears
+// minJWTSecretLen and the length floor cannot see it; it is public, so a service
+// booting on it has a forgeable signing key. TestDevSecretConstMatchesEnvExample
+// ties this constant to .env.example so a rotation that updates the committed
+// default but forgets this copy fails the build rather than silently disarming
+// usesPublicDevSecret.
+const knownPublicDevSecret = "dev-secret-change-in-production-32ch"
+
+// usesPublicDevSecret reports whether secret is the committed public dev default.
+// It is a value check, not an "is this the env default?" check: the value is the
+// exposure however it arrives — JWT_SECRET unset (env.Or supplies it), set
+// explicitly to the committed literal, or copied verbatim from .env.example.
+func usesPublicDevSecret(secret string) bool {
+	return secret == knownPublicDevSecret
 }
 
 // buildIssuer constructs the JWT issuer exactly as Run does. Run and the TTL
