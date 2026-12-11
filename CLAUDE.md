@@ -18,7 +18,7 @@ Go microservices on k3d (dev) / k3s (lab), Postgres schema-per-service, NATS Jet
 | svc-aerial-billing        | 8086 | billing        | `/billing/v1/`    | CDR ingest → usage rollups → invoices |
 | svc-aerial-messaging      | 8087 | messaging      | `/msg/v1/`        | E2E messaging over NATS Jetstream; presence |
 
-Shared library: `lib-aerial-go` (auth, cors, etag, httplog, metrics, ratelimit, recover, respond, secure, timeout, tracing, health).
+Shared library: `lib-aerial-go` (bodylimit, env, envaudit, health, httplog, jwt, metrics, recover, respond, runner, secure, timeout, tracing). Checked against the directory listing in both directions by `runner.TestCLAUDEMD_LibPackageListMatchesTheDirectory`. This line used to name six directories that did not exist — `auth`, `cors`, `etag` and `ratelimit` still do not (cors lives inside `runner`; etag and a rate limiter are unwritten), and `secure`/`timeout` were created by the change that added this test — while omitting five that did.
 
 ## RAN plane (not the control plane)
 
@@ -56,10 +56,29 @@ svc-aerial-{name}/
 ## Middleware Chain (all services)
 
 ```
-recover → metrics → tracing → secure → cors → httplog → ratelimit → timeout → body_limit → [auth] → handler
+recover → metrics → secure → cors → httplog → timeout → auth → bodyLimit → handler
 ```
 
-Timeout 15 s; body limit 4 MB; rate-limit 100 req/sec per IP default.
+Assembled by `runner.Handler`, named by `runner.ChainOrder()`, and checked against
+this line by `runner.TestCLAUDEMD_MiddlewareChainMatchesTheCode`. Every middleware
+also has a behavioural test proving it is in the chain and not merely imported
+(`lib-aerial-go/runner/runner_chain_test.go`).
+
+Timeout 15 s (`timeout.Default`; the request context carries the deadline AND the
+middleware answers 504 itself if the handler ignores it); body limit 4 MiB
+(`bodylimit.DefaultMaxBytes`).
+
+`svc-aerial-messaging`'s WebSocket route `/v1/messages/stream` is exempt from the
+timeout via `Opts.TimeoutExemptPaths` — it is meant to stay open, and the timeout's
+buffering writer cannot be hijacked.
+
+**Rate limiting is NOT implemented.** This line claimed "rate-limit 100 req/sec per
+IP" for a middleware that did not exist. It is not a one-line addition: every
+service sits behind the nginx gateway, so `r.RemoteAddr` is the gateway for all
+traffic and a per-IP limiter keyed on it collapses into one global bucket, while
+keying on `X-Forwarded-For` trusts a header any client can set unless the gateway is
+known to overwrite it. That decision (which header, trusted on which deployments)
+is why it is a separate change rather than part of the chain fix.
 
 ## Key Patterns
 
@@ -67,7 +86,7 @@ Timeout 15 s; body limit 4 MB; rate-limit 100 req/sec per IP default.
 - **Sentinel errors**: `model.ErrXxxNotFound`; check with `errors.Is()`.
 - **Transaction support**: `repository.DBTX` + `TxBeginner` interface (events/payroll pattern from backend-log).
 - **Background health**: `atomic.Bool` updated every 5s, not per-request DB ping.
-- **HMAC request signing**: optional `X-Signature` + `X-Timestamp` via `lib-aerial-go/hmacauth`.
+- **HMAC request signing**: **not implemented.** `HMAC_SIGNING_KEY` / `HMAC_SKEW` are documented in `lib-aerial-go/envaudit` and read by nothing; there is no `hmacauth` package and no service applies such a middleware. Listed here because the env vars exist and will look wired to anyone who finds them.
 - **Device-bound refresh tokens**: refresh tokens carry `device_id`, families with reuse detection.
 - **NATS Jetstream contracts**: subjects in `core.event.*`; one consumer per service; retention by interest.
 - **OTel auto-instrumentation**: all HTTP + DB calls; SDK pre-wired in `lib-aerial-go/tracing`.
