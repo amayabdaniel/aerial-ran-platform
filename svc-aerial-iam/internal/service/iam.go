@@ -57,7 +57,21 @@ func (s *IAM) Signup(ctx context.Context, req model.SignupRequest) (*model.User,
 		return nil, errors.Join(model.ErrInvalidArgument, errors.New("password too short"))
 	}
 
-	if existing, _ := s.repo.GetUserByEmail(ctx, req.Email); existing != nil {
+	// The duplicate check has to distinguish "no such user" from "could not
+	// find out". ErrUserNotFound is the genuine miss; anything else means the
+	// answer is unknown, and an unknown answer must not be rendered as either
+	// outcome. The discarded error here used to make every lookup failure read
+	// as ErrUserExists, because the repository returned a non-nil *model.User
+	// alongside its error — so a dropped connection refused a free address
+	// with "user already exists", which the caller cannot retry out of and
+	// which raises no error for the operator. Fail loud instead, and before
+	// the org/user writes: iam.users.email is UNIQUE, so proceeding on an
+	// unknown answer would just race the constraint.
+	existing, err := s.repo.GetUserByEmail(ctx, req.Email)
+	if err != nil && !errors.Is(err, model.ErrUserNotFound) {
+		return nil, err
+	}
+	if err == nil && existing != nil {
 		return nil, model.ErrUserExists
 	}
 

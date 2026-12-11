@@ -18,38 +18,79 @@ rediscovered.
 | 2 | `svc-aerial-subscriber/internal/service/sim.go` Create | Open5GS `Upsert` error dropped | 201 with an "active" SIM a UE can't attach with | actionable (provisioning) | 78193be |
 | 3 | `svc-aerial-ran-control/internal/ranctl/ranctl.go` Status | `CountDocuments` error → 0 | `subscribers: 0` reads as an empty network | actionable (operational) | 18437aa |
 | 4 | `svc-aerial-subscriber/internal/service/sim.go` Suspend & Terminate | `open5gs.Delete` error dropped | 204 "suspended"/"terminated" for a line the UE can still attach with | actionable (security + billing) | d7ad500 |
-| 5 | `svc-aerial-iam/internal/service/iam.go` Refresh (reuse detection) | `RevokeFamily` error dropped | returns `ErrTokenReuse` ("family revoked") while the compromised family stays valid | actionable (security) | this commit |
+| 5 | `svc-aerial-iam/internal/service/iam.go` Refresh (reuse detection) | `RevokeFamily` error dropped | returns `ErrTokenReuse` ("family revoked") while the compromised family stays valid | actionable (security) | 476b508 |
+| 6 | `svc-aerial-iam/internal/service/iam.go` Signup (duplicate check) | `GetUserByEmail` error dropped, **and the repo returned a non-nil pointer with it** | `ErrUserExists` for an address nobody has registered — a free signup refused with a message no retry clears | actionable (correctness + UX) | `service/signup_lookup_failure_test.go`, `repository/nil_on_error_test.go` |
 
 ## Reviewed — actionable, not yet fixed (follow-ups)
 
-_None._ The last actionable item — iam Refresh reuse-detection swallowing
-`RevokeFamily` — is now fixed (#5): on a revoke failure the service fails closed
-and returns `ErrReuseRevokeFailed` (→ 500 `reuse_revoke_failed`) instead of a
-clean "reuse handled". The window is narrow (needs a live reuse attack plus a DB
-failure on the revoke), but a security control that fails silently is exactly the
-kind that should fail loud.
+_None._
+
+Previously the last actionable item was #5 (iam Refresh reuse-detection
+swallowing `RevokeFamily`): on a revoke failure the service now fails closed and
+returns `ErrReuseRevokeFailed` (→ 500 `reuse_revoke_failed`) instead of a clean
+"reuse handled". The window is narrow (needs a live reuse attack plus a DB
+failure on the revoke), but a security control that fails silently is exactly
+the kind that should fail loud.
+
+The 2026-12-11 re-run then found #6, which this sweep's own greps could not
+see — see **Method**. Its shape is worth stating separately, because it is the
+one that makes a discarded error dangerous rather than merely untidy:
+
+> `GetUserByEmail` allocated `u := &model.User{}` *before* the query, scanned
+> into it, mapped only `pgx.ErrNoRows` to `(nil, ErrUserNotFound)`, and ended
+> `return u, err`. On every other failure the caller received a **non-nil
+> pointer to a half-scanned struct alongside a non-nil error**. `Signup`
+> discarded the error and tested the pointer, so any lookup failure read as
+> "this email is taken".
+
+A discarded error is usually a zero value that reads as absence. Here it was a
+non-zero value that read as *presence*, which is why no existing test caught
+it: the service's `fakeRepo` returns `(nil, ErrUserNotFound)` on a miss and had
+no failure mode at all, so every fake lookup failure was kinder than the real
+one. Fixed on both layers — the service distinguishes "no such user" from
+"could not find out" and fails loud before any write; the repository now
+returns a nil pointer with every error, so a future caller that tests the
+pointer cannot resurrect it.
 
 ## Reviewed — not actionable (intentional / durable / inert)
 
-- **`svc-aerial-messaging/internal/messaging/messaging.go:86`** — `Send` discards
+- **`svc-aerial-messaging/.../messaging.go`, `Service.Send`** — discards
   the JetStream publish error. The message row is already committed to Postgres
   (source of truth) and surfaces on the next Inbox poll, so live fan-out is a
   best-effort optimization, not a lost message. Not actionable.
-- **`svc-aerial-messaging/.../messaging.go:202`** — `_ = msg.Ack()`. JetStream is
+- **`svc-aerial-messaging/.../messaging.go`, `Handler.stream`** — `_ = msg.Ack()`. JetStream is
   at-least-once; a missed ack means redelivery, not loss. Not actionable.
-- **`svc-aerial-esim/internal/service/esim.go:143`** — `_ = s.prov.Cancel(...)` on
-  Cancel. The eSIM is marked cancelled locally regardless; the Airalo adapter's
+- **`svc-aerial-esim/internal/service/esim.go`, `ESIM.Cancel`** — `_ = s.prov.Cancel(...)`. The eSIM is marked cancelled locally regardless; the Airalo adapter's
   `Cancel` is a documented no-op and the mock just drops in-memory state. Low
   cost risk; revisit only if a provider with real cancellation billing is wired.
-- **`svc-aerial-ran-control/internal/gnb/gnb.go:182-188`** — `NestedString/…`
+- **`svc-aerial-ran-control/internal/gnb/gnb.go`, `toView`** — `NestedString/…`
   `(value, found, err)` triples ignore `found`/`err`. These read optional fields
   off CRs we created; a missing field correctly defaults (e.g. phase → "Pending").
   Not an error-into-wrong-answer; intentional optional extraction.
-- **`lib-aerial-go/respond/respond.go:31`** — `_, _ = w.Write(...)`. A failed
+- **`lib-aerial-go/respond/respond.go`, `JSON`** — `_, _ = w.Write(...)`. A failed
   write means the client already disconnected; nothing actionable remains.
-- **`svc-aerial-ran-control/internal/ranctl/ranctl.go:77`** — `if err == nil`
+- **`svc-aerial-ran-control/internal/ranctl/ranctl.go`, `New`** — `if err == nil`
   around the boot-time Mongo ping. Deliberate best-effort init (the service must
   start even if Open5GS lags); the count path (#3) now reports the outage.
+
+- **`claims, _ := jwt.FromContext(...)`** in `billing.me`/`billing.org`,
+  `messaging` and `provision` handlers — `FromContext` returns `(*Claims, bool)`
+  and the `bool` is dropped, so a miss would be a nil-pointer dereference on the
+  next line, not a wrong answer. Unreachable as wired: `runner.authSkipPaths`
+  leaves only `/metrics`, `/v1/health` and `/v1/ready` unguarded and none of
+  these services adds to `Opts.AuthSkipPaths`, so the middleware rejects the
+  request before the handler runs. **Becomes actionable the moment a handler
+  path is added to `Opts.AuthSkipPaths`** — the public route would then panic
+  into a 500 (caught by `recover`) instead of returning 401. If that happens,
+  check the `bool`.
+- **`req, _ := http.NewRequestWithContext(...)`** in `esim/provider/airalo.go`
+  (×2) and `ranctl.go` — errors only on a malformed method or URL, both
+  compile-time constants here; a failure would be a nil-request panic at the
+  first `Do`, not a plausible wrong answer. Inert.
+- **`body, _ := io.ReadAll(res.Body)` / `buf, _ := json.Marshal(...)`** in
+  `airalo.go` and `messaging.Send` — read for an error message or marshal a
+  struct with no unmarshalable field. A truncated error string is not a wrong
+  answer that drives a decision. Inert.
 
 ## Method
 
@@ -58,3 +99,30 @@ Swept with: `grep 'if err == nil'`, err-branch-returns-default, and
 harmless shutdown/close/rand/io.Copy. Re-run those greps after adding code that
 touches an external dependency (DB, Mongo, NATS, k8s API) — that boundary is
 where this habit recurs.
+
+**2026-12-11 — the method had a blind spot, now closed.** The `_ =`/`_, _ =`
+prong is anchored at the start of a statement, so it only ever matched a
+*discard-only* line. It never saw the far more common Go shape where the value
+is kept and the error dropped:
+
+```sh
+# the prong that was missing (value kept, error dropped)
+git grep -nIP ',\s*_\s*:?=' -- 'svc-aerial-*' 'lib-aerial-go' ':!*_test.go' \
+  | grep -vP '^\S+:\d+:\s*_(,\s*_)*\s*='   # drop what prong 3 already covers
+```
+
+The counts, so a re-runner can tell drift from a real change: the bare `grep -P`
+matches **21** lines today, of which **4** (`respond.JSON`'s `w.Write`,
+`iam`'s `rand.Read`, `messaging.Send`'s `js.Publish`, `ranctl`'s `io.Copy`) the
+original `_ =` prong already caught. That leaves **17** of the new shape today —
+**18** before this commit, because finding #6 was the eighteenth, and it was the
+one actionable swallow in the whole re-run. Everything the sweep had found until
+then was an `_ =` discard; the bug that mattered was an `existing, _ :=`. All of
+them are classified above or in **Fixed**; re-run this prong too, not just the
+original three.
+
+A second lesson from #6, for whoever re-runs this: a swallow's danger is set by
+what the callee returns *alongside* the error, which no grep shows. `(nil, err)`
+makes a discarded error read as absence; `(non-nil, err)` makes it read as
+presence, and presence is what gets acted on. When a hit is a value-plus-error
+discard, open the callee and check what the value is on the error path.

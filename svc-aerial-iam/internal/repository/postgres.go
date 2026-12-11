@@ -11,6 +11,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Invariant for every method here: on a non-nil error the returned pointer is
+// nil. Four of them used to end in `return <ptr>, err` after scanning into a
+// pointer allocated up front, so a failure handed the caller a non-nil pointer
+// to a half-scanned struct. Any caller that tested the pointer instead of the
+// error then read a failure as a found row — which is exactly what made
+// Signup's discarded error refuse free email addresses with ErrUserExists (see
+// service/signup_lookup_failure_test.go). Callers that check the error see no
+// change; the invariant is here so the next caller that checks the pointer
+// cannot resurrect the bug.
+//
 // Postgres holds a pgx pool — all repository methods are on this type.
 type Postgres struct {
 	pool *pgxpool.Pool
@@ -43,7 +53,10 @@ func (p *Postgres) GetOrgBySlug(ctx context.Context, slug string) (*model.Organi
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, model.ErrOrgNotFound
 	}
-	return o, err
+	if err != nil {
+		return nil, err
+	}
+	return o, nil
 }
 
 // CreateUser inserts a user.
@@ -71,7 +84,10 @@ func (p *Postgres) GetUserByEmail(ctx context.Context, email string) (*model.Use
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, model.ErrUserNotFound
 	}
-	return u, err
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 // GetUserByID returns the user.
@@ -84,7 +100,10 @@ func (p *Postgres) GetUserByID(ctx context.Context, id string) (*model.User, err
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, model.ErrUserNotFound
 	}
-	return u, err
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
 }
 
 // UpsertDevice creates or updates a device fingerprint for a user.
@@ -98,7 +117,10 @@ func (p *Postgres) UpsertDevice(ctx context.Context, userID, fingerprint, name s
 		 RETURNING id::text, user_id::text, COALESCE(device_name,''), fingerprint, last_seen, created_at`,
 		userID, fingerprint, name, now,
 	).Scan(&d.ID, &d.UserID, &d.DeviceName, &d.Fingerprint, &d.LastSeen, &d.CreatedAt)
-	return d, err
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // StoreRefreshToken persists a hashed refresh token.
