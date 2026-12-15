@@ -1,12 +1,14 @@
 go 1.26.1
 
+toolchain go1.27.5
+
 use (
 	./lib-aerial-go
-	./svc-aerial-iam
-	./svc-aerial-subscriber
+	./svc-aerial-billing
 	./svc-aerial-esim
+	./svc-aerial-iam
+	./svc-aerial-messaging
 	./svc-aerial-provision
 	./svc-aerial-ran-control
-	./svc-aerial-billing
-	./svc-aerial-messaging
+	./svc-aerial-subscriber
 )
