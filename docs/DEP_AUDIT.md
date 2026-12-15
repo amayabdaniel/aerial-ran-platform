@@ -28,6 +28,22 @@ rerun; the audit trail belongs in the repo, not in a session transcript.
 Verified: all 8 modules `go build ./...` clean and `go test ./...` green
 (21 packages ok, 0 failures) under go1.27.5.
 
+### The builder image has to move with the floor
+
+`infra/dockerfiles/Dockerfile.svc` carried `ARG GO_VERSION=1.26`, which is now
+below the floor. A toolchain floor above the builder image is not free: with
+`GOTOOLCHAIN=auto` the image build silently downloads the newer toolchain into
+the builder layer, and with `GOTOOLCHAIN=local` it refuses the build outright.
+Either way the base stops describing what compiles the binary. Default raised to
+`1.27.5`.
+
+Note this one base is **not** digest-pinned, unlike the rest of the fleet, and
+cannot be while the version is an `ARG`: a digest names one exact image, so it
+cannot vary with the argument it is meant to parameterise. The build is
+reproducible to a patch version here, not to a digest. If this repo later wants
+digest-level reproducibility, the choice is between dropping the `ARG` and
+resolving the digest per build in the caller.
+
 ### `go.work` is in the diff on purpose
 
 `go.work` is **tracked** in this repo, and its `go`/`toolchain` lines

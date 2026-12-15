@@ -1,7 +1,7 @@
 # Multi-stage build for any svc-aerial-* service.
 # Build with:  docker build -f infra/dockerfiles/Dockerfile.svc \
 #               --build-arg SVC=svc-aerial-iam -t aerial-iam:dev .
-ARG GO_VERSION=1.26
+ARG GO_VERSION=1.27.5
 FROM golang:${GO_VERSION}-alpine AS build
 
 ARG SVC
