@@ -19,6 +19,8 @@ import (
 	jwtlib "github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/jwt"
 	"github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/metrics"
 	recoverlib "github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/recover"
+	"github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/secure"
+	"github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/timeout"
 	"github.com/amayabdaniel/aerial-ran-platform/lib-aerial-go/tracing"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -42,6 +44,12 @@ type Opts struct {
 	// guard, in addition to the always-public /metrics, /v1/health, /v1/ready.
 	// iam adds its public /v1/auth/* endpoints here.
 	AuthSkipPaths []string
+	// TimeoutExemptPaths are paths that must not be bounded by the per-request
+	// timeout, matched exactly. Long-lived connections are the case:
+	// svc-aerial-messaging's WebSocket route is meant to stay open, and the
+	// timeout middleware's buffering writer cannot be hijacked. Everything else
+	// gets the deadline.
+	TimeoutExemptPaths []string
 	// Mount is called after pgxpool is ready; mount your handlers on mux.
 	Mount func(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, jwt *jwtlib.Issuer)
 }
@@ -116,7 +124,8 @@ func Run(opts Opts) {
 	}
 
 	authMW := issuer.Middleware(authSkipPaths(opts)...)
-	stack := Handler(logger, opts.ServiceName, opts.CORSOrigins, authMW, mux)
+	stack := HandlerWithTimeout(logger, opts.ServiceName, opts.CORSOrigins, authMW,
+		timeout.Default, timeout.ExactPaths(opts.TimeoutExemptPaths...), mux)
 
 	srv := &http.Server{
 		Addr:              ":" + opts.Port,
@@ -223,17 +232,48 @@ func authSkipPaths(opts Opts) []string {
 	return append(paths, opts.AuthSkipPaths...)
 }
 
-// Handler assembles the standard middleware chain around mux:
-// recover → metrics → cors → httplog → auth → bodyLimit → handler. It is
-// exported so each service's cmd/server test can drive the real stack and prove
-// the request-body limit is enforced; Run uses it too, so the body limit cannot
-// be dropped here without those tests failing.
+// ChainOrder names the middleware Handler applies, outermost first. It is the
+// single source of truth for the chain as documented: CLAUDE.md's chain line is
+// checked against it by TestCLAUDEMD_MiddlewareChainMatchesTheCode, because the
+// chain in that file described three middlewares that did not exist in any form
+// (secure, ratelimit, timeout) and placed tracing in a chain it was never part of.
+//
+// A middleware added to Handler without a name here, or named here without being
+// applied, is the same defect in a new coat — so keep them in step and give the
+// new one a behavioural test in runner_chain_test.go.
+func ChainOrder() []string {
+	return []string{"recover", "metrics", "secure", "cors", "httplog", "timeout", "auth", "bodyLimit"}
+}
+
+// Handler assembles the standard middleware chain around mux, outermost first,
+// in ChainOrder. It is exported so each service's cmd/server test can drive the
+// real stack; Run uses it too, so a middleware cannot be dropped here without
+// those tests failing.
+//
+// Placement notes, since the order is the only thing that makes some of these
+// work at all:
+//   - recover is outermost so it sees a panic from anything below, including the
+//     goroutine the timeout middleware re-panics onto the request goroutine.
+//   - secure sets headers before anything can write, so they are present on a
+//     recovered 500 and on the timeout's own 504, not just on handler responses.
+//   - timeout sits above auth so that auth's own work is bounded too, and below
+//     httplog so a timed-out request is still logged with its real duration.
 func Handler(logger *slog.Logger, serviceName, corsOrigins string, authMW func(http.Handler) http.Handler, mux http.Handler) http.Handler {
+	return HandlerWithTimeout(logger, serviceName, corsOrigins, authMW, timeout.Default, nil, mux)
+}
+
+// HandlerWithTimeout is Handler with the request budget and its exemptions made
+// explicit. Handler delegates here so there is one chain, not two that can drift.
+func HandlerWithTimeout(logger *slog.Logger, serviceName, corsOrigins string,
+	authMW func(http.Handler) http.Handler, budget time.Duration, exempt timeout.ExemptFunc,
+	mux http.Handler) http.Handler {
 	return chain(
 		recoverlib.Middleware(logger),
 		metrics.Middleware(serviceName),
+		secure.Middleware(),
 		corsMW(corsOrigins),
 		httplog.Middleware(logger),
+		timeout.Middleware(budget, exempt),
 		authMW,
 		bodylimit.Middleware(bodylimit.DefaultMaxBytes),
 	)(mux)

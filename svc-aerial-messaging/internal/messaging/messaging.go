@@ -22,6 +22,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+// StreamPath is the WebSocket route. Named so that main.go can declare it exempt
+// from the per-request timeout by referring to the same constant the mux routes
+// on -- a copied string literal in two modules is how an exemption and the route
+// it exempts drift apart, and the failure would be silent: the route keeps
+// working until the day the timeout middleware starts closing it.
+const StreamPath = "/v1/messages/stream"
+
 const (
 	subjectSent = "core.event.message.sent"
 	streamName  = "AERIAL_MESSAGES"
@@ -157,7 +164,7 @@ func OriginHostsFromCSV(csv string) []string {
 func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/messages", h.send)
 	mux.HandleFunc("GET /v1/messages/inbox", h.inbox)
-	mux.HandleFunc("GET /v1/messages/stream", h.stream)
+	mux.HandleFunc("GET "+StreamPath, h.stream)
 }
 
 func (h *Handler) send(w http.ResponseWriter, r *http.Request) {

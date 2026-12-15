@@ -69,6 +69,17 @@ pointer cannot resurrect it.
   Not an error-into-wrong-answer; intentional optional extraction.
 - **`lib-aerial-go/respond/respond.go`, `JSON`** — `_, _ = w.Write(...)`. A failed
   write means the client already disconnected; nothing actionable remains.
+- **`lib-aerial-go/timeout/timeout.go`, `bufferedWriter.commit` and
+  `bufferedWriter.timedOut`** — `_, _ = b.inner.Write(...)` (×2). Both are the
+  terminal write of the response to the real `ResponseWriter`: `commit` flushes
+  the buffered handler body, `timedOut` writes the 504 envelope. A failed write
+  at that point means the client is already gone and there is no later step to
+  skip — same shape as `respond.JSON` above. Note the *other* discard in this
+  file is deliberate and is not this class: `bufferedWriter.Write` returns
+  `(len(p), nil)` once `expired` is set, reporting bytes as written that are
+  dropped on purpose, so a handler still running after the deadline does not
+  treat the drop as an I/O error. That one is a documented lie to the handler,
+  not a swallowed error, and the reason is in the code comment.
 - **`svc-aerial-ran-control/internal/ranctl/ranctl.go`, `New`** — `if err == nil`
   around the boot-time Mongo ping. Deliberate best-effort init (the service must
   start even if Open5GS lags); the count path (#3) now reports the outage.
@@ -112,11 +123,20 @@ git grep -nIP ',\s*_\s*:?=' -- 'svc-aerial-*' 'lib-aerial-go' ':!*_test.go' \
 ```
 
 The counts, so a re-runner can tell drift from a real change: the bare `grep -P`
-matches **21** lines today, of which **4** (`respond.JSON`'s `w.Write`,
-`iam`'s `rand.Read`, `messaging.Send`'s `js.Publish`, `ranctl`'s `io.Copy`) the
-original `_ =` prong already caught. That leaves **17** of the new shape today —
-**18** before this commit, because finding #6 was the eighteenth, and it was the
-one actionable swallow in the whole re-run. Everything the sweep had found until
+matches **23** lines (2026-12-15; **21** at the 2026-12-11 sweep), of which **6**
+(`respond.JSON`'s `w.Write`, `iam`'s `rand.Read`, `messaging.Send`'s
+`js.Publish`, `ranctl`'s `io.Copy`, and the two `bufferedWriter` writes added by
+this branch) the original `_ =` prong already catches. That leaves **17** of the
+new shape — unchanged from 2026-12-11, and **18** before the commit that fixed
+#6, because finding #6 was the eighteenth and it was the one actionable swallow
+in that whole re-run.
+
+**Reading the drift correctly matters more than the totals.** Bare went 21 → 23
+and the filtered figure did not move, which is the signature of new code adding
+only prong-3-shaped discards — not of the sweep going stale. Both new lines came
+in with this branch's `timeout` middleware and are classified above. Compare the
+*filtered* number first: it is the one that tracks the shape this prong exists
+to find. Everything the sweep had found until
 then was an `_ =` discard; the bug that mattered was an `existing, _ :=`. All of
 them are classified above or in **Fixed**; re-run this prong too, not just the
 original three.
